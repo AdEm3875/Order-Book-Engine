@@ -5,10 +5,10 @@
 namespace LimitOrderBook {
 
 struct Trade {
-    OrderId buy_order_id;
-    OrderId sell_order_id;
-    Price price;
-    Quantity quantity;
+    OrderId  buy_order_id = 0;
+    OrderId  sell_order_id = 0;
+    Price    price = 0;
+    Quantity quantity = 0;
 };
 
-}
+} // namespace LimitOrderBook

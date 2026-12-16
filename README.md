@@ -1,52 +1,100 @@
-Markdown# High-Performance C++20 Limit Order Book Engine
+# Order Book Engine (C++20)
 
-A low-latency, deterministic Limit Order Book (LOB) matching engine implemented in modern C++20. Designed to deliver multi-million order throughput per second using price-time priority (FIFO) execution and constant-time O(1) order cancellations.
+A Limit Order Book matching engine written in C++20 with no external dependencies. Supports price-time (FIFO) matching, O(1) order cancellation, Limit/Market/IOC/FOK order types, in-place order modification, and L1/L2 market data queries.
 
----
+## Features
 
-## Architectural Design
+- **Order Types**: `Limit` (GTC), `Market`, `IOC` (Immediate-Or-Cancel), and `FOK` (Fill-Or-Kill).
+- **O(1) Cancellation**: `order_map_` stores direct iterators into both the price level map and the FIFO list, so canceling an order does not search the price tree.
+- **Order Modification (`modifyOrder`)**: Reducing quantity at the same price updates in place and keeps FIFO queue position. Changing price or increasing quantity cancels and re-submits the order.
+- **Market Data**: `bestBid()`, `bestAsk()`, `spread()`, `getOrder()`, and `getDepth()` using cached per-level volume.
+- **Reusable Trade Buffer**: `addOrder(order, trades_out)` writes into a caller-provided `std::vector<Trade>` to avoid per-order allocations on the hot path.
+- **CLI & Tests**: Interactive command-line interface (`--interactive`), demo mode, benchmark binary, and CTest unit test suite.
 
-The engine leverages a hybrid container architecture to balance algorithmic efficiency, deterministic matching, and cache performance:
+## Architecture
 
 ```text
-                  +-----------------------------------------+
-                  |              order_map_                 |
-                  |   std::unordered_map<OrderId, Location> |
-                  +--------------------+--------------------+
-                                       |
-                         Direct Iterator Reference O(1)
-                                       |
-                                       v
- +---------------------------------------------------------------------------+
- |                                   bids_                                   |
- |       std::map<Price, std::list<Order>, std::greater<Price>>               |
- +--------------+------------------------------------------------------------+
- | Price Level  | Order Queue (std::list<Order> - FIFO Time Priority)        |
- +--------------+------------------------------------------------------------+
- |  $105.00     | [Order 2: 10 qty] -> [Order 4: 50 qty]                      |
- |  $100.00     | [Order 1: 25 qty]                                          |
- +--------------+------------------------------------------------------------+
-Price Priority: Bids are sorted in descending order (std::greater), and Asks are sorted in ascending order (std::less) using balanced red-black trees (std::map).Time Priority (FIFO): Orders at the same price level sit in an ordered std::list<Order>. New orders are appended to the back (push_back), while incoming aggressive orders match against the front (front).Instant Cancellation O(1): An internal std::unordered_map maps every OrderId to an OrderLocation struct holding direct iterators into the std::list. This guarantees O(1) cancellations without scanning price levels.Time & Space ComplexityOperationTime ComplexityNotesaddOrder() (Resting)O(log P)Inserts into price tree where P is active price levels.cancelOrder()O(1)Direct hash lookup and constant-time iterator erasure.matchOrder()O(M * log P)Matches top of book where M is number of generated trades.hasOrder()O(1)Direct hash table check.Space ComplexityO(N)Linear memory relative to active resting orders N.Performance BenchmarksEngine performance was measured by executing 1,000,000 pre-generated orders (50/50 Buy/Sell ratio, randomized prices and quantities) to isolate execution latency from RNG overhead.Compiler / EnvironmentCompiler FlagsThroughputAverage LatencyGCC 13+ (Linux / WSL)-O3 -std=c++205.55 Million ops/sec~180 ns / orderMSVC (Visual Studio 2022)/O2 /Ob2 /Oi /Ot + LTO4.27 Million ops/sec~234 ns / orderProject StructurePlaintext.
+               +-----------------------------------------------+
+               |                   order_map_                  |
+               |   std::unordered_map<OrderId, OrderLocation>  |
+               +----------------------+------------------------+
+                                      |
+                         Direct Iterators (O(1) lookup)
+                                      |
+                                      v
+ +-----------------------------------------------------------------------------+
+ |                  bids_ (std::greater) / asks_ (std::less)                   |
+ |                 std::map<Price, PriceLevel, Comparator>                     |
+ +-------------+-------------------+-------------------------------------------+
+ | Price Level | Cached Total Qty  | FIFO Queue (std::list<Order>)             |
+ +-------------+-------------------+-------------------------------------------+
+ |   $105      | 60                | [Order #2: qty 10] -> [Order #4: qty 50]  |
+ |   $100      | 25                | [Order #1: qty 25]                        |
+ +-------------+-------------------+-------------------------------------------+
+```
+
+### Complexity
+
+| Operation | Complexity | Notes |
+| --- | --- | --- |
+| `addOrder()` (resting) | `O(log P)` | `P` = active price levels |
+| `addOrder()` (matching) | `O(M + L)` | `M` = matched orders, `L` = levels cleared |
+| `cancelOrder()` | `O(1)` amortized | Direct iterator erase from list and map |
+| `modifyOrder()` (qty down) | `O(1)` | In-place update, keeps FIFO priority |
+| `modifyOrder()` (price/qty up) | `O(log P + M)` | Cancels and re-enters matching |
+| `bestBid()` / `bestAsk()` / `spread()` | `O(1)` | Reads map `begin()` |
+| `getDepth(K)` | `O(K)` | Uses cached level volume |
+| Space | `O(N)` | `N` = active resting orders |
+
+## Project Layout
+
+```text
+.
 ├── include/
-│   ├── Order.hpp         # Order data structure & constructor
-│   ├── OrderBook.hpp     # Matching engine declaration & container layout
-│   ├── Trade.hpp         # Execution record struct
-│   └── Types.hpp         # Strongly-typed aliases (Price, Quantity, OrderId)
+│   ├── Types.hpp            # Price/Quantity/OrderId types, enums, PriceLevelInfo
+│   ├── Order.hpp            # Order struct
+│   ├── Trade.hpp            # Trade execution record
+│   └── OrderBook.hpp        # OrderBook interface and container layout
 ├── src/
-│   ├── OrderBook.cpp     # Core engine implementation (matching, add, cancel)
-│   ├── benchmark.cpp     # 1M order performance test suite
-│   └── main.cpp          # Functional verification and integration tests
-├── CMakeLists.txt        # Build system configuration
-└── README.md
-Build and RunPrerequisitesC++20 compatible compiler (GCC 10+, Clang 10+, or MSVC 2019+)CMake 3.16 or higherCompilation StepsPowerShell# 1. Generate build configuration
+│   ├── OrderBook.cpp        # Matching engine implementation
+│   ├── main.cpp             # Demo and interactive CLI
+│   └── benchmark.cpp        # Throughput and latency benchmarks
+├── tests/
+│   └── test_order_book.cpp  # Unit tests
+└── CMakeLists.txt
+```
+
+## Build and Run
+
+Requires a C++20 compiler (GCC 10+, Clang 10+, or MSVC 2019+) and CMake 3.16+.
+
+```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
-
-# 2. Build library and test executables
 cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
 
-# 3. Run functional verification tests
-.\build\Release\order_book_test.exe
+Run the executables:
 
-# 4. Run throughput benchmark
-.\build\Release\benchmark.exe
-Future Optimization RoadmapCustom Memory Pool Allocator: Replacing std::list heap allocations with a pre-allocated fixed-size arena to eliminate runtime malloc/free calls.Flat Price Array Indexing: Replacing std::map with direct array indexing (PriceLevel levels[MAX_PRICE]) for true O(1) price level lookup.Cache-Friendly Hash Map: Upgrading std::unordered_map to an open-addressing flat hash map (robin_hood / flat_hash_map) to minimize CPU cache misses.Development NotesCore Engine Logic: Algorithmic architecture, modern C++ matching logic, O(1) iterator tracking, and memory management were engineered entirely from scratch.Build System Integration: Cross-platform CMake target configuration and Link-Time Code Generation (LTCG / LTO) flags were refined with AI tooling assistance.
+```bash
+./build/order_book_cli                # Guided demo
+./build/order_book_cli --interactive  # Interactive prompt (type 'help')
+./build/benchmark                     # 1M-op benchmark
+```
+
+*(With MSVC / multi-config generators, binaries are under `build/Release/`.)*
+
+## Benchmarks
+
+Measured over 1,000,000 pre-generated operations (GCC 16.2, `-O3 -std=c++20 -flto=auto`, Windows x86_64):
+
+| Workload | Throughput | Avg Latency | p50 | p95 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| Pure Limit Adds (50/50 Buy/Sell) | 4.59 M ops/sec | 217.9 ns/op | - | - | - |
+| Mixed (70% Limit / 18% Cancel / 7% Modify / 5% Market) | 6.63 M ops/sec | 150.9 ns/op | 141.0 ns | 213.0 ns | 389.0 ns |
+
+## Possible Next Steps
+
+- Custom object pool / intrusive list to eliminate `std::list` node heap allocations.
+- Flat tick-indexed array for `O(1)` price level indexing.
+- Open-addressing hash map instead of `std::unordered_map` to improve cache locality.
